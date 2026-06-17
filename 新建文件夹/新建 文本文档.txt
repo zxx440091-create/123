@@ -1,0 +1,328 @@
+`timescale 1ns / 1ps
+
+// ========================================================
+// 顶层模块：打铃器系统
+// (已添加：K15按键切换分钟十位/个位独立修改，及选中位闪烁)
+// ========================================================
+module bell_system (
+    input  wire clk_100m,     // 100MHz 系统时钟
+    input  wire rst_n,        // PB0复位按键 (实物常态为0)
+    input  wire key_hour,     // PB1校时 
+    input  wire key_min,      // PB2校分
+    input  wire key_pause,    // PB3暂停/设置切换 
+    input  wire key_min_sel,  // 新增: PB4(引脚K15) 分钟十位/个位选择
+    input  wire [3:0] sw_dur, // 拨码开关 SW0~SW3
+    output wire [3:0] seg_sel,// 数码管位选 
+    output wire [7:0] seg_dat,// 数码管段选 
+    output wire bell_out      // 打铃输出 LED
+);
+
+    // 防止系统因常态低电平而死机
+    wire sys_rst_n = ~rst_n; 
+
+    wire clk_1hz, clk_1khz, clk_scroll;
+    
+    wire pulse_hour, pulse_min, pulse_pause, pulse_min_sel;
+    wire [4:0] hour;
+    wire [5:0] min;
+    wire [5:0] sec;
+    
+    reg is_paused; 
+    wire in_set_mode = is_paused; 
+    wire min_sel_flag; // 0代表选中个位，1代表选中十位
+
+    // 1. 多路分频器
+    clk_divider u_clk_div (
+        .clk_100m(clk_100m), .rst_n(sys_rst_n),
+        .clk_1hz(clk_1hz), .clk_1khz(clk_1khz), .clk_scroll(clk_scroll)
+    );
+
+    // 2. 按键消抖 
+    key_debounce u_key_h  (.clk(clk_1khz), .rst_n(sys_rst_n), .key_in(key_hour),    .key_pulse(pulse_hour));
+    key_debounce u_key_m  (.clk(clk_1khz), .rst_n(sys_rst_n), .key_in(key_min),     .key_pulse(pulse_min));
+    key_debounce u_key_p  (.clk(clk_1khz), .rst_n(sys_rst_n), .key_in(key_pause),   .key_pulse(pulse_pause));
+    key_debounce u_key_ms (.clk(clk_1khz), .rst_n(sys_rst_n), .key_in(key_min_sel), .key_pulse(pulse_min_sel));
+
+    // 3. 暂停/设置模式切换逻辑
+    always @(posedge clk_1khz or negedge sys_rst_n) begin
+        if(!sys_rst_n) is_paused <= 1'b0;
+        else if(pulse_pause) is_paused <= ~is_paused;
+    end
+
+    // 4. 实时时钟核心 
+    rtc_core u_rtc (
+        .clk_1khz(clk_1khz), .clk_1hz(clk_1hz), .rst_n(sys_rst_n),
+        .pulse_hour(pulse_hour), .pulse_min(pulse_min), .pulse_min_sel(pulse_min_sel),
+        .is_paused(is_paused),
+        .hour(hour), .min(min), .sec(sec),
+        .min_sel_flag(min_sel_flag)
+    );
+
+    // 5. 打铃控制模块
+    bell_ctrl u_bell (
+        .clk_1hz(clk_1hz), .rst_n(sys_rst_n),
+        .sw_dur(sw_dur),
+        .hour(hour), .min(min), .sec(sec),
+        .bell_out(bell_out)
+    );
+
+    // 6. 显示模块 
+    seg_display u_seg (
+        .clk_1khz(clk_1khz), .clk_scroll(clk_scroll), .rst_n(sys_rst_n),
+        .hour(hour), .min(min), .sec(sec),
+        .in_set_mode(in_set_mode), .min_sel_flag(min_sel_flag),
+        .seg_sel(seg_sel), .seg_dat(seg_dat)
+    );
+
+endmodule
+
+
+// ========================================================
+// 子模块1：多路分频器
+// ========================================================
+module clk_divider(
+    input wire clk_100m, rst_n,
+    output reg clk_1hz, clk_1khz, clk_scroll
+);
+    reg [25:0] cnt_1hz;
+    reg [16:0] cnt_1khz;
+    reg [25:0] cnt_scroll; 
+    
+    always @(posedge clk_100m or negedge rst_n) begin
+        if(!rst_n) begin
+            cnt_1hz <= 0; clk_1hz <= 0;
+            cnt_1khz <= 0; clk_1khz <= 0;
+            cnt_scroll <= 0; clk_scroll <= 0;
+        end else begin
+            if(cnt_1hz == 49_999_999) begin cnt_1hz <= 0; clk_1hz <= ~clk_1hz; end
+            else cnt_1hz <= cnt_1hz + 1;
+            
+            if(cnt_1khz == 49_999) begin cnt_1khz <= 0; clk_1khz <= ~clk_1khz; end
+            else cnt_1khz <= cnt_1khz + 1;
+            
+            if(cnt_scroll == 49_999_999) begin cnt_scroll <= 0; clk_scroll <= ~clk_scroll; end
+            else cnt_scroll <= cnt_scroll + 1;
+        end
+    end
+endmodule
+
+
+// ========================================================
+// 子模块2：按键消抖与弹起触发器
+// ========================================================
+module key_debounce(
+    input wire clk, rst_n, key_in, output reg key_pulse
+);
+    reg [3:0] shift_reg;
+    reg key_state, key_state_d;
+    always @(posedge clk or negedge rst_n) begin
+        if(!rst_n) begin shift_reg <= 4'b0; key_state <= 1'b0; end
+        else begin
+            shift_reg <= {shift_reg[2:0], key_in};
+            if(shift_reg == 4'b1111) key_state <= 1'b1;      
+            else if(shift_reg == 4'b0000) key_state <= 1'b0; 
+        end
+    end
+    always @(posedge clk or negedge rst_n) begin
+        if(!rst_n) begin key_state_d <= 1'b0; key_pulse <= 1'b0; end
+        else begin
+            key_state_d <= key_state;
+            key_pulse <= (key_state_d == 1'b1 && key_state == 1'b0); 
+        end
+    end
+endmodule
+
+
+// ========================================================
+// 子模块3：实时时钟核心逻辑 (新增分钟位数切换与分离运算)
+// ========================================================
+module rtc_core(
+    input wire clk_1khz, clk_1hz, rst_n, 
+    input wire pulse_hour, pulse_min, pulse_min_sel, is_paused,
+    output reg [4:0] hour,
+    output reg [5:0] min,
+    output reg [5:0] sec,
+    output reg min_sel_flag // 0:调个位(默认), 1:调十位
+);
+    reg clk_1hz_d;
+    always @(posedge clk_1khz or negedge rst_n) begin
+        if(!rst_n) clk_1hz_d <= 1'b0;
+        else clk_1hz_d <= clk_1hz;
+    end
+    wire tick_1sec = (clk_1hz == 1'b1 && clk_1hz_d == 1'b0);
+
+    always @(posedge clk_1khz or negedge rst_n) begin
+        if(!rst_n) begin
+            hour <= 5'd8; min <= 6'd29; sec <= 6'd50;
+            min_sel_flag <= 1'b0;
+        end else begin
+            if (is_paused) begin
+                // 处理位切换 (K15)
+                if (pulse_min_sel) min_sel_flag <= ~min_sel_flag;
+
+                // 处理调分加法
+                if (pulse_min) begin
+                    sec <= 0; // 调分时秒数归零
+                    if (min_sel_flag == 1'b0) begin
+                        // 逻辑：只调个位。满9归0，不向十位进位
+                        if (min % 10 == 9) min <= min - 9;
+                        else min <= min + 1;
+                    end else begin
+                        // 逻辑：只调十位。满5归0
+                        if (min / 10 == 5) min <= min - 50;
+                        else min <= min + 10;
+                    end
+                end 
+                
+                // 处理调时
+                if (pulse_hour) begin
+                    hour <= (hour == 23) ? 0 : hour + 1;
+                end 
+            end else begin
+                min_sel_flag <= 1'b0; // 退出设置模式时重置选择标志
+                if (tick_1sec) begin
+                    if(sec == 59) begin
+                        sec <= 0;
+                        if(min == 59) begin
+                            min <= 0;
+                            if(hour == 23) hour <= 0;
+                            else hour <= hour + 1;
+                        end else min <= min + 1;
+                    end else sec <= sec + 1;
+                end
+            end
+        end
+    end
+endmodule
+
+
+// ========================================================
+// 子模块4：打铃控制模块
+// ========================================================
+module bell_ctrl(
+    input wire clk_1hz, rst_n,
+    input wire [3:0] sw_dur,
+    input wire [4:0] hour,
+    input wire [5:0] min,
+    input wire [5:0] sec,
+    output reg bell_out
+);
+    reg [3:0] timer;
+    reg [3:0] actual_dur;
+    always @(*) begin
+        if(sw_dur < 4'd5) actual_dur = 4'd5;
+        else actual_dur = sw_dur;
+    end
+    wire time_match = (sec == 0) && (
+        (hour==8 && min==30) || (hour==9 && min==15) || (hour==9 && min==20) ||
+        (hour==10 && min==5) || (hour==10 && min==25) || (hour==11 && min==10) || 
+        (hour==11 && min==15) || (hour==12 && min==0) ||
+        (hour==13 && min==30) || (hour==14 && min==15) || (hour==14 && min==20) ||
+        (hour==15 && min==5) || (hour==15 && min==20) || (hour==16 && min==5) ||
+        (hour==16 && min==10) || (hour==16 && min==50)
+    );
+    always @(posedge clk_1hz or negedge rst_n) begin
+        if(!rst_n) begin bell_out <= 0; timer <= 0; end
+        else begin
+            if(time_match && !bell_out) begin
+                bell_out <= 1'b1;
+                timer <= actual_dur; 
+            end else if (bell_out) begin
+                if(timer > 1) timer <= timer - 1;
+                else bell_out <= 0;
+            end
+        end
+    end
+endmodule
+
+
+// ========================================================
+// 子模块5：显示驱动 (引入选中状态闪烁功能)
+// ========================================================
+module seg_display(
+    input wire clk_1khz, clk_scroll, rst_n, 
+    input wire [4:0] hour,
+    input wire [5:0] min,
+    input wire [5:0] sec,
+    input wire in_set_mode, 
+    input wire min_sel_flag, // 选中位标志
+    output reg [3:0] seg_sel,
+    output reg [7:0] seg_dat
+);
+    reg [1:0] scan_cnt;
+    reg [2:0] scroll_pos;
+    reg [3:0] disp_num;
+    reg is_blank;         
+    reg show_dot;         
+    
+    reg [7:0] seg_code;
+    always @(*) begin
+        case(disp_num)
+            4'd0: seg_code = 8'h3F; 4'd1: seg_code = 8'h06;
+            4'd2: seg_code = 8'h5B; 4'd3: seg_code = 8'h4F;
+            4'd4: seg_code = 8'h66; 4'd5: seg_code = 8'h6D;
+            4'd6: seg_code = 8'h7D; 4'd7: seg_code = 8'h07;
+            4'd8: seg_code = 8'h7F; 4'd9: seg_code = 8'h6F;
+            default: seg_code = 8'h00;
+        endcase
+    end
+
+    always @(posedge clk_scroll or negedge rst_n) begin
+        if(!rst_n) scroll_pos <= 0;
+        else if(in_set_mode) scroll_pos <= 0; 
+        else scroll_pos <= scroll_pos + 1'b1; 
+    end
+
+    always @(posedge clk_1khz or negedge rst_n) begin
+        if(!rst_n) scan_cnt <= 0;
+        else scan_cnt <= scan_cnt + 1;
+    end
+
+    wire [2:0] current_char_idx = scroll_pos + scan_cnt;
+
+    always @(*) begin
+        is_blank = 1'b0;
+        show_dot = 1'b0;
+        disp_num = 4'd0;
+        
+        case(scan_cnt)
+            2'b00: seg_sel = 4'b1000; 
+            2'b01: seg_sel = 4'b0100; 
+            2'b10: seg_sel = 4'b0010; 
+            2'b11: seg_sel = 4'b0001; 
+        endcase
+
+        if (in_set_mode) begin
+            // 暂停设置模式：被选中的数字位会跟随 clk_scroll (1Hz) 交替熄灭和点亮
+            case(scan_cnt)
+                2'b00: begin disp_num = hour / 10; seg_dat = seg_code; end
+                2'b01: begin disp_num = hour % 10; seg_dat = seg_code | 8'h80; end 
+                2'b10: begin 
+                    disp_num = min / 10;  
+                    if (min_sel_flag == 1'b1 && clk_scroll) seg_dat = 8'h00; // 选中十位时闪烁
+                    else seg_dat = seg_code; 
+                end
+                2'b11: begin 
+                    disp_num = min % 10;  
+                    if (min_sel_flag == 1'b0 && clk_scroll) seg_dat = 8'h00; // 选中个位时闪烁
+                    else seg_dat = seg_code; 
+                end
+            endcase
+        end else begin
+            // 滚屏模式保持不变
+            case(current_char_idx)
+                3'd0: disp_num = hour / 10;
+                3'd1: begin disp_num = hour % 10; show_dot = 1'b1; end 
+                3'd2: disp_num = min / 10;
+                3'd3: begin disp_num = min % 10;  show_dot = 1'b1; end 
+                3'd4: disp_num = sec / 10;
+                3'd5: disp_num = sec % 10;
+                3'd6: is_blank = 1'b1; 
+                3'd7: is_blank = 1'b1; 
+            endcase
+            
+            if(is_blank) seg_dat = 8'h00; 
+            else seg_dat = show_dot ? (seg_code | 8'h80) : seg_code; 
+        end
+    end
+endmodule
